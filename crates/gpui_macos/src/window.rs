@@ -514,6 +514,11 @@ struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
+    /// Whether the last `performKeyEquivalent:` was actually consumed. AppKit
+    /// normally sends `keyDown:` only for an unconsumed equivalent, but an IME
+    /// can make that return value stale. Never suppress the follow-up keyDown
+    /// unless the equivalent was really handled.
+    last_key_equivalent_handled: bool,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     traffic_light_frames: Option<TrafficLightFrames>,
@@ -921,6 +926,7 @@ impl MacWindow {
                 appearance_changed_callback: None,
                 input_handler: None,
                 last_key_equivalent: None,
+                last_key_equivalent_handled: false,
                 synthetic_drag_counter: 0,
                 traffic_light_position: titlebar
                     .as_ref()
@@ -2068,7 +2074,12 @@ extern "C" fn reset_cursor_rects(this: &Object, _: Sel) {
 }
 
 extern "C" fn handle_key_equivalent(this: &Object, _: Sel, native_event: id) -> BOOL {
-    handle_key_event(this, native_event, true)
+    // Hold the state across the callback: handling a key equivalent may close
+    // the window (for example Cmd-W), after which `this` must not be touched.
+    let window_state = unsafe { get_window_state(this) };
+    let handled = handle_key_event(this, native_event, true);
+    window_state.as_ref().lock().last_key_equivalent_handled = handled == YES;
+    handled
 }
 
 extern "C" fn handle_key_down(this: &Object, _: Sel, native_event: id) {
@@ -2077,6 +2088,79 @@ extern "C" fn handle_key_down(this: &Object, _: Sel, native_event: id) {
 
 extern "C" fn handle_key_up(this: &Object, _: Sel, native_event: id) {
     handle_key_event(this, native_event, false);
+}
+
+/// Returns true when a key was claimed by an IME session that did not call any
+/// of `insertText:`, `setMarkedText:`, or `doCommandBySelector:`.
+///
+/// A live input context always reacts to a printable key. When it stays silent,
+/// the composition/session belongs to a dead input source and must be reset
+/// before the key is dispatched again.
+fn is_stale_ime_event(
+    is_composing: bool,
+    is_ime_printable_key: bool,
+    is_plain_printable_key: bool,
+    ime_produced_text: bool,
+    marked_range_before: Option<Range<usize>>,
+    marked_range_after: Option<Range<usize>>,
+) -> bool {
+    if ime_produced_text {
+        return false;
+    }
+    if is_ime_printable_key {
+        return true;
+    }
+    is_composing && is_plain_printable_key && marked_range_before == marked_range_after
+}
+
+fn dispatch_key_to_ime(
+    this: &Object,
+    native_event: id,
+    keystroke: &Keystroke,
+    window_state: &Arc<Mutex<MacWindowState>>,
+) -> (BOOL, Option<bool>, bool) {
+    {
+        let mut lock = window_state.as_ref().lock();
+        lock.keystroke_for_do_command = Some(keystroke.clone());
+        lock.do_command_handled.take();
+        lock.ime_produced_text = false;
+    }
+
+    let handled: BOOL = unsafe {
+        let input_context: id = msg_send![this, inputContext];
+        msg_send![input_context, handleEvent: native_event]
+    };
+
+    let mut lock = window_state.as_ref().lock();
+    lock.keystroke_for_do_command.take();
+    (
+        handled,
+        lock.do_command_handled.take(),
+        std::mem::take(&mut lock.ime_produced_text),
+    )
+}
+
+/// Drops the platform and GPUI-side composition left by a dead IME session.
+///
+/// `discardMarkedText` only clears AppKit's side, while GPUI keeps its own
+/// marked range for candidate positioning. Both have to be cleared or the next
+/// key keeps taking the dead composing path.
+fn reset_stale_ime(this: &Object) {
+    let input_context: id = unsafe { msg_send![this, inputContext] };
+    if !input_context.is_null() {
+        unsafe {
+            let _: () = msg_send![input_context, discardMarkedText];
+        }
+    }
+    with_input_handler(this, |input_handler| input_handler.unmark_text());
+    if !input_context.is_null() {
+        unsafe {
+            // Rebind the current input source. `discardMarkedText` alone can
+            // leave the context pointing at the input source that just died.
+            let _: () = msg_send![input_context, activate];
+            let _: () = msg_send![input_context, invalidateCharacterCoordinates];
+        }
+    }
 }
 
 // Things to test if you're modifying this method:
@@ -2266,8 +2350,15 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
             // the "key down" event if we've already just processed its "key equivalent" version.
             if key_equivalent {
                 lock.last_key_equivalent = Some(key_down_event.clone());
-            } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
-                return NO;
+                lock.last_key_equivalent_handled = false;
+            } else {
+                let previous_equivalent = lock.last_key_equivalent.take();
+                let skip_key_down = previous_equivalent.as_ref() == Some(&key_down_event)
+                    && lock.last_key_equivalent_handled;
+                lock.last_key_equivalent_handled = false;
+                if skip_key_down {
+                    return NO;
+                }
             }
 
             drop(lock);
@@ -2317,14 +2408,6 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                     && !key_down_event.keystroke.modifiers.function
                     && !key_down_event.keystroke.modifiers.platform)
             {
-                {
-                    let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
-                    lock.do_command_handled.take();
-                    lock.ime_produced_text = false;
-                    drop(lock);
-                }
-
                 let marked_range_before = if is_composing {
                     with_input_handler(this, |input_handler| input_handler.marked_text_range())
                         .flatten()
@@ -2337,74 +2420,16 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                 // has to reach the app through the normal dispatch path below.
                 let mut ime_swallowed_key = false;
 
-                let handled: BOOL = unsafe {
-                    let input_context: id = msg_send![this, inputContext];
-                    msg_send![input_context, handleEvent: native_event]
-                };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
-                let (do_command_handled, ime_produced_text) = {
-                    let mut lock = window_state.as_ref().lock();
-                    (
-                        lock.do_command_handled.take(),
-                        std::mem::take(&mut lock.ime_produced_text),
-                    )
-                };
+                let (handled, do_command_handled, ime_produced_text) = dispatch_key_to_ime(
+                    this,
+                    native_event,
+                    &key_down_event.keystroke,
+                    &window_state,
+                );
                 if let Some(handled) = do_command_handled {
                     return handled as BOOL;
-                } else if handled == YES {
-                    if !is_ime_printable_key || ime_produced_text {
-                        return YES;
-                    }
-
-                    // The IME claimed a printable key but never handed us any
-                    // text: no `insertText:`, no `setMarkedText:`, and no
-                    // `doCommandBySelector:`. A live input session always reacts
-                    // to a printable key it claims, so this session is stale
-                    // (the input source was switched, the window was hidden, or
-                    // the IME restarted) and silently swallowed the key. Drop the
-                    // dead composition and replay the key once; if even that
-                    // produces nothing, fall through to normal key dispatch so
-                    // the key is never lost.
-                    log::debug!("IME swallowed a printable key without producing text");
-                    let input_context: id = unsafe { msg_send![this, inputContext] };
-                    unsafe {
-                        let _: () = msg_send![input_context, discardMarkedText];
-                    }
-                    {
-                        let mut lock = window_state.as_ref().lock();
-                        lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
-                        lock.do_command_handled.take();
-                        lock.ime_produced_text = false;
-                    }
-                    let retried: BOOL =
-                        unsafe { msg_send![input_context, handleEvent: native_event] };
-                    let (retried_do_command, produced_text) = {
-                        let mut lock = window_state.as_ref().lock();
-                        lock.keystroke_for_do_command.take();
-                        (
-                            lock.do_command_handled.take(),
-                            std::mem::take(&mut lock.ime_produced_text),
-                        )
-                    };
-                    if let Some(handled) = retried_do_command {
-                        return handled as BOOL;
-                    }
-                    if retried == YES && produced_text {
-                        return YES;
-                    }
-                    ime_swallowed_key = true;
                 }
 
-                // Self-heal a stale composition. A live IME always reacts to a
-                // printable key while composing: it extends the composition
-                // (setMarkedText), commits it (insertText), or hands the key back
-                // via doCommandBySelector. If none of that happened, the IME
-                // session that created the marked range is gone without notifying
-                // us — the input source was switched mid-composition, the window
-                // was hidden (quake terminal), or the IME restarted. The stale
-                // marked range keeps every later keystroke on this dead composing
-                // path, so drop it and give the (possibly new) input source one
-                // fresh chance to start its own composition with this key.
                 let is_plain_printable_key = key_down_event
                     .keystroke
                     .key_char
@@ -2413,28 +2438,44 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
                     && !key_down_event.keystroke.modifiers.platform;
-                if is_composing
-                    && is_plain_printable_key
-                    // A live IME that extends or commits the composition always
-                    // calls back (`setMarkedText:` / `insertText:`). Only a
-                    // session that stayed completely silent is stale: tearing
-                    // down a live composition would unmark text the user is
-                    // still editing and replay the key into it, which shows up
-                    // as duplicated or garbled characters.
-                    && !ime_produced_text
-                    && with_input_handler(this, |input_handler| input_handler.marked_text_range())
-                        .flatten()
-                        == marked_range_before
-                {
-                    log::debug!("stale IME composition detected; clearing marked text");
-                    with_input_handler(this, |input_handler| input_handler.unmark_text());
-                    let retried: BOOL = unsafe {
-                        let input_context: id = msg_send![this, inputContext];
-                        msg_send![input_context, handleEvent: native_event]
-                    };
-                    if retried == YES {
+
+                let marked_range_after =
+                    with_input_handler(this, |input_handler| input_handler.marked_text_range())
+                        .flatten();
+                let stale_ime = is_stale_ime_event(
+                    is_composing,
+                    is_ime_printable_key,
+                    is_plain_printable_key,
+                    ime_produced_text,
+                    marked_range_before,
+                    marked_range_after,
+                );
+
+                // AppKit returning YES is not proof that the IME did anything.
+                // A dead session can claim the event and stay completely silent,
+                // including while a marked range is still present. Reset it and
+                // give the (possibly new) input source one fresh attempt.
+                if stale_ime {
+                    log::debug!("stale IME event detected; resetting input context");
+                    reset_stale_ime(this);
+                    let (_retried, retried_do_command, produced_text) = dispatch_key_to_ime(
+                        this,
+                        native_event,
+                        &key_down_event.keystroke,
+                        &window_state,
+                    );
+                    if let Some(handled) = retried_do_command {
+                        return handled as BOOL;
+                    }
+                    // A callback means the IME consumed the key even if
+                    // AppKit's return value is inconsistent across input
+                    // sources. Dispatching it to the app would duplicate text.
+                    if produced_text {
                         return YES;
                     }
+                    ime_swallowed_key = is_ime_printable_key;
+                } else if handled == YES || ime_produced_text {
+                    return YES;
                 }
 
                 let handled = run_callback(PlatformInput::KeyDown(key_down_event.clone()));
@@ -3479,5 +3520,49 @@ mod tests {
     #[test]
     fn display_id_for_screen_returns_none_for_null_screen() {
         assert_eq!(display_id_for_screen(nil), None);
+    }
+
+    #[test]
+    fn silent_ime_during_composition_is_stale_even_when_appkit_returns_yes() {
+        assert!(is_stale_ime_event(
+            true,
+            false,
+            true,
+            false,
+            Some(0..2),
+            Some(0..2),
+        ));
+    }
+
+    #[test]
+    fn live_ime_composition_is_not_reset() {
+        assert!(!is_stale_ime_event(
+            true,
+            false,
+            true,
+            true,
+            Some(0..2),
+            Some(0..3),
+        ));
+        assert!(!is_stale_ime_event(
+            true,
+            false,
+            true,
+            false,
+            Some(0..2),
+            Some(0..3),
+        ));
+    }
+
+    #[test]
+    fn non_printable_key_in_dead_composition_is_not_treated_as_a_fresh_ime_key() {
+        assert!(!is_stale_ime_event(
+            true,
+            false,
+            false,
+            false,
+            Some(0..2),
+            Some(0..2),
+        ));
     }
 }
