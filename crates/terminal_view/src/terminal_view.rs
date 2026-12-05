@@ -379,6 +379,20 @@ fn completion_command_input(terminal: &Terminal) -> Option<String> {
     })
 }
 
+fn completion_token_is_current(
+    terminal: &Terminal,
+    token: &CompletionToken,
+    current_prefix: &str,
+) -> bool {
+    completion_command_input(terminal)
+        .and_then(|input| parse_last_word(&input))
+        .is_some_and(|current| {
+            current.directory_prefix == token.directory_prefix
+                && current.file_prefix == current_prefix
+                && current.quote == token.quote
+        })
+}
+
 fn completion_menu_layout(
     bounds: TerminalBounds,
     cursor_line: i32,
@@ -2196,7 +2210,7 @@ impl TerminalView {
         let terminal = self.terminal.read(cx);
         if terminal.vi_mode_enabled()
             || terminal.last_content.mode.contains(Modes::ALT_SCREEN)
-            || terminal.ssh_session().is_some()
+            || terminal.is_remote_session()
         {
             return false;
         }
@@ -2328,6 +2342,15 @@ impl TerminalView {
             cx.notify();
             return;
         };
+        if !completion_token_is_current(self.terminal.read(cx), &token, &current_prefix) {
+            // The shell line changed while the menu was open (for example an
+            // IME commit or a paste). Appending a candidate to the new input
+            // would corrupt it, so close the stale menu instead.
+            self.completion = None;
+            self.cancel_completion_task();
+            cx.notify();
+            return;
+        }
         let shell_kind = self
             .terminal
             .read(cx)
@@ -3740,6 +3763,10 @@ mod tests {
         let (_pane, terminal, terminal_view) =
             add_display_only_terminal(&project, window_handle, true, cx);
 
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"$ \x1b]133;A\x07\x1b]133;B\x07ls f", cx);
+        });
+
         terminal_view.update(cx, |view, cx| {
             view.completion = Some(CompletionState::Open {
                 token: parse_last_word("ls f").unwrap(),
@@ -3820,10 +3847,14 @@ mod tests {
         let (_pane, terminal, terminal_view) =
             add_display_only_terminal(&project, window_handle, true, cx);
 
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"$ \x1b]133;A\x07\x1b]133;B\x07ls s", cx);
+        });
+
         terminal_view.update(cx, |view, _| {
             view.completion = Some(CompletionState::Open {
-                token: parse_last_word("ls f").unwrap(),
-                current_prefix: "f".to_string(),
+                token: parse_last_word("ls s").unwrap(),
+                current_prefix: "s".to_string(),
                 candidates: vec![
                     CompletionCandidate {
                         name: "foo".to_string(),
@@ -3852,7 +3883,7 @@ mod tests {
         );
         assert_eq!(
             terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
-            vec![b"src/".to_vec()],
+            vec![b"rc/".to_vec()],
             "Enter should only write the selected completion to the shell"
         );
     }
@@ -4082,6 +4113,10 @@ mod tests {
         let (_pane, terminal, terminal_view) =
             add_display_only_terminal(&project, window_handle, true, cx);
 
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"$ \x1b]133;A\x07\x1b]133;B\x07cd f", cx);
+        });
+
         terminal_view.update(cx, |view, cx| {
             view.completion = Some(CompletionState::Open {
                 token: parse_last_word("cd f").unwrap(),
@@ -4101,6 +4136,45 @@ mod tests {
         assert_eq!(
             terminal.update(cx, |terminal, _| terminal.take_input_log()),
             vec![b"oo/".to_vec()]
+        );
+    }
+
+    #[gpui::test]
+    async fn accepting_path_completion_after_the_line_changes_does_not_insert_text(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, cx);
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"$ \x1b]133;A\x07\x1b]133;B\x07cat f", cx);
+        });
+
+        terminal_view.update(cx, |view, cx| {
+            view.completion = Some(CompletionState::Open {
+                token: parse_last_word("cat f").unwrap(),
+                current_prefix: "f".to_string(),
+                candidates: vec![CompletionCandidate {
+                    name: "foo".to_string(),
+                    is_dir: false,
+                }],
+                total_matches: 1,
+                selected: 0,
+            });
+
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"\r\x1b[2Kcat fI", cx);
+            });
+            view.accept_completion_at(0, cx);
+            assert!(view.completion.is_none());
+        });
+
+        assert!(
+            terminal
+                .update(cx, |terminal, _| terminal.take_input_log())
+                .is_empty(),
+            "a menu for an older command line must not modify the shell input"
         );
     }
 

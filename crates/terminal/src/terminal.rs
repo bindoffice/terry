@@ -3636,12 +3636,21 @@ impl Terminal {
         }
         match &self.terminal_type {
             TerminalType::Pty { info, .. } => {
-                // The foreground process is authoritative here: it is `ssh`
-                // exactly while the connection is up, so a stale `OSC 7` report
-                // cannot keep the session alive after it closes.
                 let current = info.current.read();
-                let process = current.as_ref()?;
-                ssh_destination_from_argv(&process.argv)
+                if let Some(destination) = current
+                    .as_ref()
+                    .and_then(|process| ssh_destination_from_argv(&process.argv))
+                {
+                    return Some(SshSession { destination });
+                }
+
+                // The process snapshot is refreshed asynchronously. During the
+                // hand-off from the shell to `ssh` it can still name the shell,
+                // which used to re-enable local path completion for a remote
+                // session. The command marker is a safe fallback: treating a
+                // local line as remote only disables Terry's completion,
+                // whereas the reverse reads the wrong filesystem.
+                self.ssh_destination_from_command_context()
                     .map(|destination| SshSession { destination })
             }
             TerminalType::DisplayOnly => {
@@ -3654,14 +3663,29 @@ impl Terminal {
                 if self.local_osc7_after_remote {
                     return None;
                 }
-                self.ssh_command_hint
-                    .as_ref()
-                    .map(|hint| hint.destination.clone())
+                self.ssh_destination_from_command_context()
                     .or_else(|| self.remote_osc7_host())
                     .or_else(|| self.ssh_destination.clone())
                     .map(|destination| SshSession { destination })
             }
         }
+    }
+
+    fn ssh_destination_from_command_context(&self) -> Option<String> {
+        if self.local_osc7_after_remote {
+            return None;
+        }
+        self.ssh_command_hint
+            .as_ref()
+            .map(|hint| hint.destination.clone())
+    }
+
+    /// Whether this terminal is attached to a filesystem other than the local
+    /// one, so operations such as path completion must not inspect it locally.
+    pub fn is_remote_session(&self) -> bool {
+        self.is_remote_terminal
+            || self.ssh_session().is_some()
+            || (!self.local_osc7_after_remote && self.remote_osc7_host().is_some())
     }
 
     /// Records the destination of an SSH connection this terminal was launched
@@ -7195,6 +7219,9 @@ mod tests {
 
         // The remote shell's integration reports from the remote host.
         terminal.update(cx, |terminal, cx| {
+            // This terminal was launched as `ssh web`, so the launch-time
+            // destination is known before any remote output arrives.
+            terminal.set_ssh_destination(Some("web".to_string()));
             terminal.write_output(b"\x1b]7;file://build-box/srv/www\x07", cx);
         });
         cx.run_until_parked();
@@ -7215,6 +7242,23 @@ mod tests {
                 Some(PathBuf::from("/srv/www"))
             );
             assert_eq!(terminal.title(true), "www");
+            assert!(terminal.is_remote_session());
+        });
+
+        // Returning to a local prompt clears the SSH state even though the
+        // launch-time destination is still recorded.
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]7;file://localhost/home/solos\x07", cx);
+        });
+        cx.run_until_parked();
+        terminal.update(cx, |terminal, _cx| {
+            assert_eq!(terminal.ssh_session(), None);
+            assert_eq!(terminal.remote_working_directory(), None);
+            assert!(!terminal.is_remote_session());
+            assert_eq!(
+                terminal.display_working_directory(),
+                Some(PathBuf::from("/home/solos"))
+            );
         });
     }
 
@@ -7377,6 +7421,38 @@ mod tests {
             if let TerminalType::Pty { info, .. } = &terminal.terminal_type {
                 info.kill_current_process();
             }
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_pty_ssh_session_falls_back_to_the_local_command_hint(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.executor().allow_parking();
+
+        let (terminal, _completion_rx) = build_test_terminal(cx, "sh", &["-i"]).await;
+
+        terminal.update(cx, |terminal, _| {
+            // The shell is still the foreground process while `ssh` starts.
+            terminal.ssh_command_hint = Some(SshCommandHint {
+                destination: "alice@web".into(),
+                depth: 1,
+            });
+            assert_eq!(
+                terminal.ssh_session(),
+                Some(SshSession {
+                    destination: "alice@web".into()
+                }),
+                "the command marker must cover the process-snapshot hand-off"
+            );
+            assert!(terminal.is_remote_session());
+
+            // A local prompt after the remote session clears the marker.
+            terminal.local_osc7_after_remote = true;
+            assert_eq!(terminal.ssh_session(), None);
+            assert!(!terminal.is_remote_session());
         });
     }
 

@@ -69,7 +69,17 @@ impl CompletionToken {
         current_prefix: &str,
         shell_kind: ShellKind,
     ) -> String {
-        let mut text = self.remaining_text(&candidate.name, current_prefix, shell_kind);
+        let mut text = if candidate.name.starts_with(current_prefix) {
+            self.remaining_text(&candidate.name, current_prefix, shell_kind)
+        } else {
+            // Filesystems on macOS and Windows are usually case-insensitive.
+            // A candidate such as `README` can therefore match a typed `rea`
+            // without sharing the exact spelling. Erase the stale prefix first
+            // instead of appending the whole candidate to it.
+            let mut replacement = "\u{7f}".repeat(current_prefix.chars().count());
+            replacement.push_str(&escape_suffix(&candidate.name, self.quote, shell_kind));
+            replacement
+        };
         if candidate.is_dir {
             text.push(path_separator(shell_kind));
         } else {
@@ -275,7 +285,11 @@ pub(crate) async fn find_candidates(
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !name.starts_with(&token.file_prefix) {
+        if !file_name_starts_with(
+            name,
+            &token.file_prefix,
+            path_completion_is_case_insensitive(),
+        ) {
             continue;
         }
         if !include_hidden && name.starts_with('.') {
@@ -305,6 +319,15 @@ pub(crate) async fn find_candidates(
     });
 
     Ok(candidates)
+}
+
+fn path_completion_is_case_insensitive() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+fn file_name_starts_with(name: &str, prefix: &str, case_insensitive: bool) -> bool {
+    name.starts_with(prefix)
+        || (case_insensitive && name.to_lowercase().starts_with(&prefix.to_lowercase()))
 }
 
 fn escape_suffix(suffix: &str, quote: CompletionQuote, shell_kind: ShellKind) -> String {
@@ -560,5 +583,44 @@ mod tests {
             ),
             " file'\\''s.txt' "
         );
+    }
+
+    #[test]
+    fn candidate_with_a_different_case_replaces_the_typed_prefix() {
+        let token = parse_last_word("cat rea").unwrap();
+        assert_eq!(
+            token.candidate_text(
+                &CompletionCandidate {
+                    name: "README".into(),
+                    is_dir: false,
+                },
+                "rea",
+                ShellKind::Posix,
+            ),
+            format!("\u{7f}\u{7f}\u{7f}README ")
+        );
+    }
+
+    #[test]
+    fn replacing_a_directory_prefix_keeps_the_trailing_separator() {
+        let token = parse_last_word("cd doc").unwrap();
+        assert_eq!(
+            token.candidate_text(
+                &CompletionCandidate {
+                    name: "Documents".into(),
+                    is_dir: true,
+                },
+                "doc",
+                ShellKind::Posix,
+            ),
+            format!("\u{7f}\u{7f}\u{7f}Documents/")
+        );
+    }
+
+    #[test]
+    fn path_matching_can_be_case_insensitive_when_the_filesystem_is() {
+        assert!(!file_name_starts_with("README", "rea", false));
+        assert!(file_name_starts_with("README", "rea", true));
+        assert!(file_name_starts_with("README", "READ", true));
     }
 }

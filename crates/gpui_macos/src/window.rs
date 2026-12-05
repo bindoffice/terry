@@ -2098,6 +2098,7 @@ extern "C" fn handle_key_up(this: &Object, _: Sel, native_event: id) {
 /// before the key is dispatched again.
 fn is_stale_ime_event(
     is_composing: bool,
+    ime_claimed_event: bool,
     is_ime_printable_key: bool,
     is_plain_printable_key: bool,
     ime_produced_text: bool,
@@ -2108,7 +2109,7 @@ fn is_stale_ime_event(
         return false;
     }
     if is_ime_printable_key {
-        return true;
+        return ime_claimed_event;
     }
     is_composing && is_plain_printable_key && marked_range_before == marked_range_after
 }
@@ -2444,6 +2445,7 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                         .flatten();
                 let stale_ime = is_stale_ime_event(
                     is_composing,
+                    handled == YES,
                     is_ime_printable_key,
                     is_plain_printable_key,
                     ime_produced_text,
@@ -2473,7 +2475,10 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                     if produced_text {
                         return YES;
                     }
-                    ime_swallowed_key = is_ime_printable_key;
+                    // The old composition is gone. If the fresh input context
+                    // still produces nothing and the app doesn't consume the
+                    // key, insert the character below rather than losing it.
+                    ime_swallowed_key = is_plain_printable_key;
                 } else if handled == YES || ime_produced_text {
                     return YES;
                 }
@@ -3526,6 +3531,7 @@ mod tests {
     fn silent_ime_during_composition_is_stale_even_when_appkit_returns_yes() {
         assert!(is_stale_ime_event(
             true,
+            true,
             false,
             true,
             false,
@@ -3538,6 +3544,7 @@ mod tests {
     fn live_ime_composition_is_not_reset() {
         assert!(!is_stale_ime_event(
             true,
+            true,
             false,
             true,
             true,
@@ -3545,6 +3552,7 @@ mod tests {
             Some(0..3),
         ));
         assert!(!is_stale_ime_event(
+            true,
             true,
             false,
             true,
@@ -3561,8 +3569,22 @@ mod tests {
             false,
             false,
             false,
+            false,
             Some(0..2),
             Some(0..2),
+        ));
+    }
+
+    #[test]
+    fn a_declined_printable_key_is_not_a_stale_ime_event() {
+        assert!(!is_stale_ime_event(
+            false,
+            false,
+            true,
+            true,
+            false,
+            None,
+            None,
         ));
     }
 }
