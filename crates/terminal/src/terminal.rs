@@ -1202,6 +1202,41 @@ impl TerminalBuilder {
         }
     }
 
+    /// Build a display-only terminal at the source session's grid size.
+    ///
+    /// Replay and live PTY output contain width-dependent cursor sequences. If
+    /// they are parsed at the builder's debug default instead of the size the
+    /// program actually used, those sequences can wrap differently and leave a
+    /// later prompt stranded to the right of the screen.
+    pub fn new_display_only_with_grid_size(
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        window_id: u64,
+        background_executor: &BackgroundExecutor,
+        path_style: PathStyle,
+        columns: usize,
+        rows: usize,
+    ) -> TerminalBuilder {
+        let bounds = if columns == 0 || rows == 0 {
+            TerminalBounds::default()
+        } else {
+            let mut bounds = TerminalBounds::default();
+            bounds.bounds.size.width = bounds.cell_width * columns;
+            bounds.bounds.size.height = bounds.line_height * rows;
+            bounds
+        };
+        Self::new_display_only_with_bounds(
+            cursor_shape,
+            alternate_scroll,
+            max_scroll_history_lines,
+            window_id,
+            background_executor,
+            path_style,
+            bounds,
+        )
+    }
+
     pub fn new(
         working_directory: Option<PathBuf>,
         task: Option<TaskState>,
@@ -6584,6 +6619,50 @@ mod tests {
 
         assert!(line1_col0, "First line should start at column 0");
         assert!(line2_col0, "Second line should start at column 0");
+    }
+
+    #[gpui::test]
+    async fn test_display_only_replay_uses_source_grid_size(cx: &mut TestAppContext) {
+        const COLUMNS: usize = 184;
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_grid_size(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                COLUMNS,
+                40,
+            )
+            .subscribe(cx)
+        });
+
+        terminal.update(cx, |terminal, _cx| {
+            let bounds = terminal.last_content().terminal_bounds;
+            assert_eq!(bounds.num_columns(), COLUMNS);
+            assert_eq!(bounds.num_lines(), 40);
+        });
+
+        // zsh emits this width-dependent marker (PROMPT_SP) when the previous
+        // command left a partial line. Parsing it at a narrower default width
+        // wraps the padding early and leaves PROMPT> in the middle of a row.
+        let mut output = b"hello\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m".to_vec();
+        output.extend(std::iter::repeat(b' ').take(COLUMNS - 1));
+        output.extend_from_slice(b"\r \rPROMPT> ");
+        terminal.update(cx, |terminal, cx| terminal.write_output(&output, cx));
+
+        let snapshot = terminal.update(cx, |terminal, _cx| terminal.screen_snapshot());
+        let prompt_start = snapshot
+            .cells
+            .iter()
+            .find(|cell| cell.text == "P")
+            .expect("prompt should be visible");
+        assert_eq!(
+            (prompt_start.row, prompt_start.column),
+            (1, 0),
+            "prompt should start a new row at column zero"
+        );
     }
 
     #[gpui::test]

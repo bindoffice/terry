@@ -130,6 +130,10 @@ impl AttachedReader {
         self.replayed_bytes
     }
 
+    pub fn size(&self) -> (u16, u16) {
+        (0, 0)
+    }
+
     pub fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
         Err(unsupported())
     }

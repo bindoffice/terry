@@ -1388,6 +1388,7 @@ pub struct AttachedReader {
     reader: BufReader<UnixStream>,
     session: String,
     replayed_bytes: usize,
+    size: (u16, u16),
 }
 
 impl AttachedReader {
@@ -1399,6 +1400,15 @@ impl AttachedReader {
     /// oldest part when the emulator cannot keep that much scrollback.
     pub fn replayed_bytes(&self) -> usize {
         self.replayed_bytes
+    }
+
+    /// The session's current PTY grid size.
+    ///
+    /// The client must parse replay at this size. Shells emit width-dependent
+    /// redraw sequences (for example zsh's `PROMPT_SP` marker), so parsing at a
+    /// different width before the pane is laid out permanently shifts prompts.
+    pub fn size(&self) -> (u16, u16) {
+        self.size
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -1474,14 +1484,16 @@ fn attach_with_options(
         match serde_json::from_slice::<Reply>(&payload)? {
             Reply::Attached {
                 session,
+                cols,
+                rows,
                 replayed_bytes,
-                ..
             } => {
                 return Ok((
                     AttachedReader {
                         reader,
                         session,
                         replayed_bytes,
+                        size: (cols, rows),
                     },
                     AttachedWriter {
                         writer: Mutex::new(writer),

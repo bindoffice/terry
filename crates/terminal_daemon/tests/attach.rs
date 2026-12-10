@@ -78,6 +78,7 @@ fn spawn_attach_input_and_reattach() {
         .expect("spawn");
 
     let (mut reader, writer) = attach(&socket, &session);
+    assert_eq!(reader.size(), (80, 24));
     let mut output = String::new();
     read_until(&mut reader, &mut output, "READY");
     writer.input(b"hello\n").expect("input");
@@ -97,6 +98,24 @@ fn spawn_attach_input_and_reattach() {
     let (mut reader, _writer) = attach(&socket, &session);
     let mut replay = String::new();
     read_until(&mut reader, &mut replay, "GOT:hello");
+
+    control.kill(&session).expect("kill");
+}
+
+#[test]
+fn attach_reports_the_existing_grid_size() {
+    let socket = start_daemon();
+    let mut control = Control::connect(&socket).expect("control");
+    let mut session_spec = spec("grid", "sleep 5");
+    session_spec.cols = 132;
+    session_spec.rows = 43;
+    let session = control.spawn(&session_spec).expect("spawn");
+
+    // Attaching with zero keeps the session's size, and the reader reports the
+    // size the GUI must use while parsing replay.
+    let (reader, _writer) =
+        terminal_daemon::attach(&socket, &session, 0, 0).expect("attach without resize");
+    assert_eq!(reader.size(), (132, 43));
 
     control.kill(&session).expect("kill");
 }

@@ -4972,18 +4972,22 @@ impl TerminalListPanel {
 
                     match attached {
                         Ok(attached) => {
+                            let (columns, rows) = attached.reader.size();
                             let path_style =
                                 project.update(cx, |project, cx| project.path_style(cx))?;
                             let settings = cx
                                 .update(|_window, cx| TerminalSettings::get_global(cx).clone())?;
                             let terminal = cx.update(|_window, cx| {
-                                let builder = terminal::TerminalBuilder::new_display_only(
+                                let builder =
+                                    terminal::TerminalBuilder::new_display_only_with_grid_size(
                                     settings.cursor_shape,
                                     settings.alternate_scroll,
                                     settings.max_scroll_history_lines,
                                     0,
                                     cx.background_executor(),
                                     path_style,
+                                    columns.into(),
+                                    rows.into(),
                                 );
                                 cx.new(|cx| builder.subscribe(cx))
                             })?;
